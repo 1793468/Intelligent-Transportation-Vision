@@ -259,9 +259,8 @@ def _draw_vis(active_cars, pair_results, tick, threshold=85.0):
                 ex = min(sx + seg_len, MIC_R_PX)
                 cv2.line(frame, (sx, py), (ex, py), beam_col, thickness)
         else:
-            # Dim dotted line
-            for sx in range(MIC_L_PX, MIC_R_PX, 8):
-                cv2.circle(frame, (sx, py), 1, C_BEAM_DIM, -1)
+            # Solid dim line — always visible
+            cv2.line(frame, (MIC_L_PX, py), (MIC_R_PX, py), C_BEAM_DIM, 1)
 
         # ── Left mic ─────────────────────────────────────────────────────────
         cv2.circle(frame, (MIC_L_PX, py), r_outer, mic_col, 1)
@@ -378,8 +377,9 @@ def main():
             manager.update(dt)
             active_cars = manager.get_active()
 
-            # ── Run acoustic engine (per-pair independent) ─────────────────────
-            result = acoustic_engine.tick(active_cars)
+            # ── Run acoustic engine (only VIOLATOR cars produce sound) ─────────
+            noisy_cars = [v for v in active_cars if v.noise_db > threshold]
+            result = acoustic_engine.tick(noisy_cars)
 
             pair_results = result["pair_results"]
             dom_freq     = result["dominant_freq"]

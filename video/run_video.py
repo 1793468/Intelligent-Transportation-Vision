@@ -1,11 +1,18 @@
 """
-run_video.py — System A: Real-Time Vehicle Detection (Vision Only)
-==================================================================
-Run with:  python run_video.py
-           python run_video.py --camera      (use real webcam instead of sim)
-           python run_video.py --no-window   (terminal only, no OpenCV window)
+run_video.py — System A: Real-Time Vehicle Detection
+======================================================
+Modes:
 
-Every frame, ALL active vehicles are printed to the terminal with full data.
+  python run_video.py                    # Simulation (virtual road, no camera)
+  python run_video.py --camera           # Live webcam  → YOLO vehicle detection
+  python run_video.py --video PATH.mp4   # Video file   → YOLO vehicle detection
+
+When --video or --camera is used:
+  • YOLOv8 detects cars, trucks, buses, motorcycles in every frame.
+  • Each detected vehicle is shown in the OpenCV window with a bounding box.
+  • A compact terminal table is printed every N frames showing:
+      Frame | Vehicle ID | Class | Confidence | Position (px) | Size (px)
+
 Press 'q' in the OpenCV window or Ctrl+C to quit.
 """
 
@@ -14,369 +21,434 @@ import os
 import time
 import argparse
 import datetime
+import threading
+import queue
 
 import cv2
 import numpy as np
 
-# ── project imports (shared modules are in the parent directory) ───────────────
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from vehicle     import VehicleManager
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "audio")))
+from vehicle       import VehicleManager
 from road_renderer import RoadRenderer
-from ocr_module  import PlateOCR, get_vehicle_list
-from plate_gen   import generate_plate_image
-from tracker     import VehicleTracker
 
-# ── ANSI colours (work on Windows 10+ with VT mode) ───────────────────────────
-RESET   = "\033[0m"
-BOLD    = "\033[1m"
-CYAN    = "\033[96m"
-GREEN   = "\033[92m"
-YELLOW  = "\033[93m"
-RED     = "\033[91m"
-MAGENTA = "\033[95m"
-DIM     = "\033[2m"
-WHITE   = "\033[97m"
+# ── ANSI colours ──────────────────────────────────────────────────────────────
+RESET   = "\033[0m";  BOLD   = "\033[1m";   CYAN  = "\033[96m"
+GREEN   = "\033[92m"; YELLOW = "\033[93m";  RED   = "\033[91m"
+MAGENTA = "\033[95m"; DIM    = "\033[2m";   WHITE = "\033[97m"
 
-# Enable VT-100 and UTF-8 output on Windows
 if sys.platform == "win32":
     import ctypes, io
-    kernel32 = ctypes.windll.kernel32
-    kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7)
-    # Reconfigure stdout/stderr to UTF-8 so box-drawing chars print correctly
+    ctypes.windll.kernel32.SetConsoleMode(
+        ctypes.windll.kernel32.GetStdHandle(-11), 7)
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+
+# ── YOLO vehicle class IDs (COCO) ─────────────────────────────────────────────
+VEHICLE_CLASSES = {2: "Car", 3: "Motorcycle", 5: "Bus", 7: "Truck"}
+
+# Colours per class (BGR)
+CLASS_COLORS = {
+    "Car":        (0,  220,  80),
+    "Truck":      (0,  160, 255),
+    "Bus":        (255, 140,  0),
+    "Motorcycle": (200,   0, 255),
+}
+
+
+# ─── Screen size ──────────────────────────────────────────────────────────────
+def _get_screen_size():
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        return u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+    except Exception:
+        return 1920, 1080
 
 
 # ─── Terminal helpers ─────────────────────────────────────────────────────────
 def _clear():
-    os.system("cls" if sys.platform == "win32" else "clear")
+    # Use ANSI escape to move cursor to top-left instead of spawning a subprocess.
+    # This avoids the ~30 ms subprocess overhead that caused video stutter.
+    sys.stdout.write("\033[H\033[J")
+    sys.stdout.flush()
+
+def _div(c="═", w=90, col=CYAN):
+    print(f"{col}{c*w}{RESET}")
+
+# ─── Background terminal printer ──────────────────────────────────────────────
+class TerminalPrinter(threading.Thread):
+    """Daemon thread that prints terminal output without blocking the video loop."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self._q: queue.Queue = queue.Queue(maxsize=4)  # drop old frames if backed up
+        self.start()
+
+    def submit(self, frame_no, fps, detections, source_label):
+        """Non-blocking put — drop silently if the queue is full."""
+        try:
+            self._q.put_nowait((frame_no, fps, detections, source_label))
+        except queue.Full:
+            pass   # video loop never waits
+
+    def run(self):
+        while True:
+            item = self._q.get()
+            if item is None:
+                break
+            _print_detection_table(*item)
+
+    def stop(self):
+        self._q.put(None)
 
 
-def _divider(char="═", width=80, color=CYAN):
-    print(f"{color}{char * width}{RESET}")
-
-
-def _row_sep(width=80):
-    print(f"{DIM}{'─' * width}{RESET}")
-
-
-def _header(frame_no: int, fps: float, active: int, total: int, violations: int):
-    _divider()
+def _print_detection_table(frame_no, fps, detections, source_label):
+    """Print a clean terminal table of detected vehicles."""
+    _clear()
+    _div()
     ts = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
-    print(
-        f"{BOLD}{CYAN}  REAL-TIME VIDEO DETECTION "
-        f"{DIM}│{RESET}{BOLD}{CYAN}  Frame #{frame_no:<6d}"
-        f"{DIM}│{RESET}{BOLD}{CYAN}  FPS: {fps:.1f}"
-        f"{DIM}│{RESET}{BOLD}{CYAN}  {ts}{RESET}"
-    )
-    _divider()
-    print(
-        f"  {GREEN}Active Vehicles: {BOLD}{active}{RESET}"
-        f"  {DIM}│{RESET}  {YELLOW}Total Detected: {BOLD}{total}{RESET}"
-        f"  {DIM}│{RESET}  {RED}Violations: {BOLD}{violations}{RESET}"
-    )
-    _divider(char="─", color=DIM)
+    print(f"{BOLD}{CYAN}  VEHICLE DETECTION  {DIM}│{RESET}{BOLD}{CYAN}"
+          f"  Frame #{frame_no:<6d}{DIM}│{RESET}{BOLD}{CYAN}"
+          f"  {fps:.1f} FPS  {DIM}│{RESET}{BOLD}{CYAN}  {ts}  "
+          f"{DIM}│{RESET}{BOLD}{CYAN}  {source_label}{RESET}")
+    _div()
+
+    if not detections:
+        print(f"\n  {DIM}  — No vehicles detected in this frame —{RESET}\n")
+        _div(c="═", col=DIM)
+        return
+
+    # Header
+    _div(c="─", w=90, col=DIM)
+    print(f"  {BOLD}{YELLOW}"
+          f"{'ID':<6}{'Class':<14}{'Conf':>6}  "
+          f"{'Centre (px)':<18}{'Size (px)':<18}{'Lane est.'}{RESET}")
+    _div(c="─", w=90, col=DIM)
+
+    for d in detections:
+        cls   = d["class"]
+        col   = GREEN if cls == "Car" else (YELLOW if cls == "Truck" else CYAN)
+        cx, cy = d["centre"]
+        w_, h_ = d["size"]
+        conf   = d["conf"]
+        vid_id = d.get("id", "?")
+        lane   = d.get("lane", "—")
+        print(f"  {WHITE}{str(vid_id):<6}{RESET}"
+              f"{col}{cls:<14}{RESET}"
+              f"{MAGENTA}{conf:>5.1f}%{RESET}  "
+              f"({cx:>4},{cy:>4})        "
+              f"{w_:>4}x{h_:<4}        "
+              f"{lane}")
+
+    _div(c="─", w=90, col=DIM)
+    print(f"  {BOLD}Total detected: {GREEN}{len(detections)}{RESET}")
+    _div(c="═", col=DIM)
 
 
-def _table_header():
-    h = (
-        f"  {BOLD}{YELLOW}"
-        f"{'Track ID':<10}"
-        f"{'Plate':<14}"
-        f"{'Lane':<7}"
-        f"{'Pos Y (m)':<12}"
-        f"{'Speed (m/s)':<14}"
-        f"{'Noise (dB)':<13}"
-        f"{'Frames':<10}"
-        f"{'Status':<12}"
-        f"{RESET}"
-    )
-    print(h)
-    _row_sep()
+# ─── Draw bounding boxes on frame ─────────────────────────────────────────────
+def _draw_detections(frame, detections, frame_no, fps, source_label):
+    h, w = frame.shape[:2]
 
+    # HUD bar
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, 0), (w, 44), (10, 12, 18), -1)
+    cv2.addWeighted(overlay, 0.8, frame, 0.2, 0, frame)
 
-def _table_row(v_dict: dict, noise_db: float, frames: int):
-    status_color = RED    if noise_db > 85.0 else GREEN
-    status_text  = "⚠ VIOLATION" if noise_db > 85.0 else "✓ OK"
-    lane = "Left " if v_dict.get("pixel_x", 0) < 150 else "Right"
-    print(
-        f"  {CYAN}#{v_dict['track_id']:<9}{RESET}"
-        f"{YELLOW}{v_dict['plate']:<14}{RESET}"
-        f"{DIM}{lane:<7}{RESET}"
-        f"{WHITE}{v_dict['position_y']:>7.1f} m    {RESET}"
-        f"{WHITE}{v_dict['speed']:>9.2f} m/s   {RESET}"
-        f"{status_color}{noise_db:>9.1f} dB  {RESET}"
-        f"{DIM}{frames:<10}{RESET}"
-        f"{status_color}{BOLD}{status_text}{RESET}"
-    )
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    cv2.putText(frame,
+                f"System A — Vehicle Detection  |  {source_label}  |  {ts}",
+                (8, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 200, 220), 1, cv2.LINE_AA)
+    cv2.putText(frame,
+                f"Frame #{frame_no}  |  {fps:.1f} FPS  |  Detected: {len(detections)}",
+                (8, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (110, 120, 140), 1, cv2.LINE_AA)
 
-
-def _footer(ocr_plate: str, ocr_read: str, threshold: float = 85.0):
-    _row_sep()
-    print(
-        f"  {DIM}dB Threshold: {YELLOW}{threshold:.0f} dB{RESET}"
-        f"  {DIM}│{RESET}  {DIM}OCR Ground Truth: {YELLOW}{ocr_plate}{RESET}"
-        f"  {DIM}│{RESET}  {DIM}OCR Extracted: {CYAN}{ocr_read}{RESET}"
-    )
-    _divider(char="═", color=DIM)
-
-
-# ─── OpenCV helpers ───────────────────────────────────────────────────────────
-BBOX_NORMAL    = (0, 230, 60)        # dark green
-BBOX_VIOLATION = (30, 30, 220)       # red
-LABEL_BG_VIOL  = (0, 0, 180)
-LABEL_BG_NORM  = (0, 120, 30)
-
-
-def _draw_overlay(frame: np.ndarray, active_cars, renderer, noise_map: dict):
-    """Draw YOLO-style bounding boxes + info labels on frame."""
-    for v in active_cars:
-        v_y_px = renderer.height - int(v.y * renderer.pixels_per_meter)
-        lane_offset = renderer.road_w_pixels // 4
-        v_x_px = renderer.road_x_start + (lane_offset * 3 if v.x > 5 else lane_offset)
-
-        car_w, car_l = 64, 116
-        x1 = max(0, v_x_px - car_w // 2)
-        y1 = max(0, v_y_px - car_l // 2)
-        x2 = min(renderer.width,  v_x_px + car_w // 2)
-        y2 = min(renderer.height, v_y_px + car_l // 2)
-
-        db   = noise_map.get(v.track_id, v.noise_db)
-        viol = db > 85.0
-        col  = BBOX_VIOLATION if viol else BBOX_NORMAL
+    for d in detections:
+        x1, y1, x2, y2 = d["box"]
+        cls   = d["class"]
+        conf  = d["conf"]
+        vid_id = d.get("id", "")
+        color = CLASS_COLORS.get(cls, (200, 200, 200))
 
         # Bounding box
-        cv2.rectangle(frame, (x1, y1), (x2, y2), col, 2)
-
-        # Corner accents
-        corner = 12
-        for cx, cy in [(x1, y1), (x2, y1), (x1, y2), (x2, y2)]:
-            dx = corner if cx == x1 else -corner
-            dy = corner if cy == y1 else -corner
-            cv2.line(frame, (cx, cy), (cx + dx, cy), col, 3)
-            cv2.line(frame, (cx, cy), (cx, cy + dy), col, 3)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
         # Label background
-        label1 = f"#{v.track_id}  {db:.1f}dB"
-        label2 = f"{v.plate}"
-        lbl_bg = LABEL_BG_VIOL if viol else LABEL_BG_NORM
-        for idx, lbl in enumerate([label1, label2]):
-            ly_top = y1 - 36 + idx * 17
-            (tw, th), _ = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
-            cv2.rectangle(frame, (x1, ly_top - th - 2), (x1 + tw + 4, ly_top + 3), lbl_bg, -1)
-            cv2.putText(frame, lbl, (x1 + 2, ly_top), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.42, (255, 255, 255), 1, cv2.LINE_AA)
+        label = f"#{vid_id} {cls} {conf:.0f}%"
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+        lx1, ly1 = x1, max(0, y1 - th - 6)
+        cv2.rectangle(frame, (lx1, ly1), (lx1 + tw + 6, ly1 + th + 6), color, -1)
+        cv2.putText(frame, label, (lx1 + 3, ly1 + th + 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 1, cv2.LINE_AA)
 
-        # Violation flash ring
-        if viol:
-            cx_v, cy_v = (x1 + x2) // 2, (y1 + y2) // 2
-            cv2.circle(frame, (cx_v, cy_v), 55, BBOX_VIOLATION, 2)
-            cv2.putText(frame, f"VIOLATION {db:.1f} dB",
-                        (x1 - 5, y1 - 42), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.45, (0, 0, 255), 2, cv2.LINE_AA)
+        # Centre dot
+        cx, cy = d["centre"]
+        cv2.circle(frame, (cx, cy), 4, color, -1)
 
-    # HUD: top-left overlay
+    return frame
+
+
+# ─── Lane estimator (based on x-position within frame width) ──────────────────
+def _estimate_lane(cx, frame_w):
+    thirds = frame_w / 3
+    if cx < thirds:
+        return "Left lane"
+    elif cx < 2 * thirds:
+        return "Centre lane"
+    else:
+        return "Right lane"
+
+
+# ─── Simulation overlay (used when no real video) ─────────────────────────────
+BBOX_NORMAL    = (0, 230, 60)
+BBOX_VIOLATION = (30, 30, 220)
+
+def _draw_sim_overlay(frame, active_cars, renderer, noise_map, threshold=85.0):
+    for v in active_cars:
+        v_y_px = renderer.height - int(v.y * renderer.pixels_per_meter)
+        lo = renderer.road_w_pixels // 4
+        v_x_px = renderer.road_x_start + (lo * 3 if v.x > 5 else lo)
+        car_w, car_l = 64, 116
+        x1 = max(0, v_x_px - car_w // 2); y1 = max(0, v_y_px - car_l // 2)
+        x2 = min(renderer.width, v_x_px + car_w // 2)
+        y2 = min(renderer.height, v_y_px + car_l // 2)
+        db   = noise_map.get(v.track_id, v.noise_db)
+        viol = db > threshold
+        col  = BBOX_VIOLATION if viol else BBOX_NORMAL
+        cv2.rectangle(frame, (x1, y1), (x2, y2), col, 2)
+        cv2.putText(frame, f"#{v.track_id}  {db:.1f}dB",
+                    (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
+                    (255, 230, 80), 1, cv2.LINE_AA)
+        cv2.putText(frame, v.plate, (x1, y1 - 18),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1, cv2.LINE_AA)
     ts = datetime.datetime.now().strftime("%H:%M:%S")
-    cv2.putText(frame, f"System A — Video Detection | {ts}",
-                (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
-                (0, 200, 200), 1, cv2.LINE_AA)
-    cv2.putText(frame, f"Vehicles: {len(active_cars)}  |  dB limit: 85",
-                (8, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.40,
-                (150, 150, 150), 1, cv2.LINE_AA)
+    cv2.putText(frame, f"System A — Simulation | {ts}",
+                (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 200, 200), 1, cv2.LINE_AA)
     return frame
 
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
 def main():
-    parser = argparse.ArgumentParser(description="System A — Real-Time Video Detection")
-    parser.add_argument("--camera",    action="store_true", help="Use real webcam (index 0)")
+    parser = argparse.ArgumentParser(description="System A — Vehicle Detection")
+    parser.add_argument("--camera",    action="store_true", help="Use webcam (index 0)")
     parser.add_argument("--video",     type=str, default=None, metavar="PATH",
-                        help="Path to a video file to process (mp4, avi, mkv, …)")
-    parser.add_argument("--no-window", action="store_true", dest="no_window",
-                        help="Suppress OpenCV window (terminal only)")
-    parser.add_argument("--fps",       type=int, default=20, help="Simulation FPS (default 20, ignored when --video is used)")
-    parser.add_argument("--max-cars",  type=int, default=4,  help="Max simultaneous vehicles")
-    parser.add_argument("--threshold", type=float, default=85.0, help="Noise threshold dB")
+                        help="Path to a video file (mp4, avi, mkv, …)")
+    parser.add_argument("--no-window", action="store_true", dest="no_window")
+    parser.add_argument("--fps",       type=int,   default=20)
+    parser.add_argument("--max-cars",  type=int,   default=4)
+    parser.add_argument("--threshold", type=float, default=85.0)
+    parser.add_argument("--conf",      type=float, default=0.35,
+                        help="YOLO confidence threshold (0–1, default 0.35)")
+    parser.add_argument("--print-every", type=int, default=1, dest="print_every",
+                        help="Print terminal table every N frames (default: every frame)")
+    parser.add_argument("--skip",        type=int, default=2,
+                        help="Run YOLO every N frames, reuse boxes in between (default: 2)")
+    parser.add_argument("--no-loop",     action="store_true", dest="no_loop",
+                        help="Stop when video ends instead of looping (default: stop)")
     args = parser.parse_args()
 
-    fps      = args.fps
-    dt       = 1.0 / fps
-    max_cars = args.max_cars
-    threshold = args.threshold
+    threshold  = args.threshold
+    screen_w, screen_h = _get_screen_size()
 
-    # ── Simulation components ─────────────────────────────────────────────────
-    manager  = VehicleManager(max_vehicles=max_cars)
-    renderer = RoadRenderer()
-    ocr      = PlateOCR()
-    tracker  = VehicleTracker()
-
-    frame_count     = 0
-    total_detected  = 0
-    violation_count = 0
-    noise_map       = {}          # track_id → noise_db
-    last_ocr_plate  = "—"
-    last_ocr_read   = "—"
-    t_prev          = time.perf_counter()
+    real_video = bool(args.video or args.camera)
 
     source_label = (
         f"File: {os.path.basename(args.video)}" if args.video
-        else "Webcam" if args.camera
-        else "Simulation"
+        else "Webcam" if args.camera else "Simulation"
     )
-    print(f"\n{BOLD}{CYAN}  ┌─────────────────────────────────────────────┐")
-    print(f"  │   SYSTEM A — Real-Time Video Detection       │")
-    print(f"  │   Source : {source_label:<34}│")
-    print(f"  │   Press  q  in OpenCV window to quit         │")
-    print(f"  │   Press  Ctrl+C  in terminal to quit         │")
-    print(f"  └─────────────────────────────────────────────┘{RESET}\n")
-    time.sleep(0.5)
 
-    # ── Video / Camera source ─────────────────────────────────────────────────
-    cap        = None
-    video_loop = False   # True only for file input (loop when clip ends)
+    print(f"\n{BOLD}{CYAN}  System A — Vehicle Detection")
+    print(f"  Source : {source_label}{RESET}\n")
 
+    # ── Load YOLO (only for real video / camera) ──────────────────────────────
+    yolo = None
+    if real_video:
+        print(f"{CYAN}  Loading YOLOv8n …{RESET}", end=" ", flush=True)
+        try:
+            from ultralytics import YOLO
+            yolo = YOLO("yolov8n.pt")  # downloads automatically on first run
+            print(f"{GREEN}ready{RESET}")
+        except Exception as e:
+            print(f"{RED}FAILED: {e}{RESET}")
+            print(f"{YELLOW}  Falling back to simulation mode.{RESET}")
+            real_video = False
+
+    # ── Simulation objects (always created; used if real_video=False) ─────────
+    manager  = VehicleManager(max_vehicles=args.max_cars)
+    renderer = RoadRenderer()
+    noise_map = {}
+
+    frame_count   = 0
+    vid_fps       = float(args.fps)
+    vid_w = vid_h = 0
+    last_detections = []          # cache last YOLO result for skipped frames
+
+    # Background terminal printer (never blocks the video loop)
+    printer = TerminalPrinter()
+
+    # ── Open video / camera ───────────────────────────────────────────────────
+    cap = None
     if args.video:
-        # ── User-supplied video file ──────────────────────────────────────────
         cap = cv2.VideoCapture(args.video)
         if not cap.isOpened():
-            print(f"{RED}  ⚠  Could not open video file: {args.video}{RESET}")
-            cap = None
+            print(f"{RED}  Could not open: {args.video}{RESET}")
+            cap = None; real_video = False
         else:
-            # Read FPS from file; fall back to args.fps if metadata is missing
-            file_fps = cap.get(cv2.CAP_PROP_FPS)
-            if file_fps and file_fps > 0:
-                fps = file_fps
-                dt  = 1.0 / fps
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            duration_s   = total_frames / fps if fps else 0
-            print(f"{GREEN}  ✓  Video file: {args.video}{RESET}")
-            print(f"{DIM}     {total_frames} frames  │  {fps:.1f} FPS  │  {duration_s:.1f} s  │  looping enabled{RESET}\n")
-            video_loop = True
+            f = cap.get(cv2.CAP_PROP_FPS)
+            if f and f > 0:
+                vid_fps = f
+            vid_w    = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            vid_h    = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            total_dur = n_frames / vid_fps if vid_fps else 0
+            print(f"{GREEN}  Video: {vid_w}x{vid_h}  {vid_fps:.1f} FPS  "
+                  f"{total_dur:.1f} s  ({n_frames} frames){RESET}")
 
     elif args.camera:
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
-            print(f"{RED}  ⚠  Could not open webcam — falling back to simulation.{RESET}")
-            cap = None
+            print(f"{YELLOW}  Webcam not found — using simulation.{RESET}")
+            cap = None; real_video = False
+        else:
+            vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            print(f"{GREEN}  Webcam: {vid_w}x{vid_h}{RESET}")
+
+    # ── Display window size (fit screen, preserve aspect ratio) ──────────────
+    if vid_w > 0 and vid_h > 0:
+        max_w = int(screen_w * 0.92)
+        max_h = int(screen_h * 0.88)
+        scale = min(max_w / vid_w, max_h / vid_h, 1.0)
+        disp_w = max(1, int(vid_w * scale))
+        disp_h = max(1, int(vid_h * scale))
+    else:
+        disp_w = renderer.width
+        disp_h = renderer.height
+        scale  = 1.0
+
+    dt = 1.0 / max(vid_fps, 1.0)
+
+    if not args.no_window:
+        cv2.namedWindow("System A", cv2.WINDOW_NORMAL)
+        cv2.resizeWindow("System A", disp_w, disp_h)
+
+    t_prev = time.perf_counter()
+    time.sleep(0.2)
+
+    print(f"\n{DIM}  Press 'q' to quit.{RESET}\n")
 
     try:
         while True:
             t_now = time.perf_counter()
             actual_fps = 1.0 / max(t_now - t_prev, 1e-6)
             t_prev = t_now
-
             frame_count += 1
 
             # ── Get frame ─────────────────────────────────────────────────────
             if cap:
                 ret, frame = cap.read()
                 if not ret:
-                    if video_loop:
-                        # End of file → loop back to start
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                        ret, frame = cap.read()
-                    if not ret:
-                        break          # webcam disconnected or unrecoverable
-                frame = cv2.resize(frame, (renderer.width, renderer.height))
-                active_cars = []     # YOLO / acoustic data comes from the real video
+                    # Video ended — stop (no loop)
+                    print(f"\n{CYAN}  Video finished at frame #{frame_count}.{RESET}")
+                    break
             else:
                 manager.update(dt)
                 active_cars = manager.get_active()
                 frame = renderer.draw_frame(active_cars)
-
-            # Update noise map
-            for v in active_cars:
-                noise_map[v.track_id] = v.noise_db
-                if v.noise_db > threshold:
-                    violation_count += 1
-
-            total_detected += len(active_cars)
-
-            # ── YOLO simulation (or real YOLO on camera) ───────────────────────
-            yolo_detections = []
-            for v in active_cars:
-                v_y_px = renderer.height - int(v.y * renderer.pixels_per_meter)
-                lo = renderer.road_w_pixels // 4
-                v_x_px = renderer.road_x_start + (lo * 3 if v.x > 5 else lo)
-                car_w, car_l = 64, 116
-                x1 = max(0, v_x_px - car_w // 2)
-                y1 = max(0, v_y_px - car_l // 2)
-                x2 = min(renderer.width, v_x_px + car_w // 2)
-                y2 = min(renderer.height, v_y_px + car_l // 2)
-                yolo_detections.append({
-                    "track_id"  : v.track_id,
-                    "plate"     : v.plate,
-                    "bbox"      : [x1, y1, x2, y2],
-                    "confidence": 0.95,
-                    "class"     : "car",
-                    "position_y": v.y,
-                })
-
-            # ── OCR (every 15 frames) ──────────────────────────────────────────
-            if frame_count % 15 == 0 and active_cars:
-                target = active_cars[0]
-                plate_img = generate_plate_image(target.plate, width=120, height=50)
-                last_ocr_plate = target.plate
-                last_ocr_read  = ocr.read_plate(plate_img)
-
-            # ── Tracker update ─────────────────────────────────────────────────
-            vehicle_list  = get_vehicle_list(active_cars)
-            tracked_list  = tracker.update(vehicle_list)
-
-            # Build frames-tracked map
-            frames_map = {v["track_id"]: v.get("frames_tracked", 0) for v in tracked_list}
-
-            # ── Terminal output ────────────────────────────────────────────────
-            _clear()
-            v_count = sum(1 for v in active_cars if v.noise_db > threshold)
-            _header(frame_count, actual_fps, len(active_cars),
-                    total_detected, violation_count)
-
-            if active_cars:
-                _table_header()
                 for v in active_cars:
-                    row_dict = {
-                        "track_id"  : v.track_id,
-                        "plate"     : v.plate,
-                        "pixel_x"   : int(v.x * 30),
-                        "position_y": v.y,
-                        "speed"     : v.speed,
-                    }
-                    _table_row(row_dict, v.noise_db, frames_map.get(v.track_id, 0))
+                    noise_map[v.track_id] = v.noise_db
+
+            # ── YOLO detection (real video / camera) ──────────────────────────
+            if real_video and yolo is not None:
+                run_yolo = (frame_count % max(1, args.skip) == 0)
+
+                if run_yolo:
+                    results = yolo.track(
+                        frame,
+                        persist=True,
+                        conf=args.conf,
+                        classes=list(VEHICLE_CLASSES.keys()),
+                        verbose=False,
+                    )
+                    detections = []
+                    if results and results[0].boxes is not None:
+                        boxes  = results[0].boxes
+                        h_f, w_f = frame.shape[:2]
+                        for i, box in enumerate(boxes):
+                            cls_id = int(box.cls[0])
+                            if cls_id not in VEHICLE_CLASSES:
+                                continue
+                            conf_v  = float(box.conf[0]) * 100.0
+                            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                            cx, cy  = (x1 + x2) // 2, (y1 + y2) // 2
+                            bw, bh  = x2 - x1, y2 - y1
+                            vid_id  = int(box.id[0]) if box.id is not None else i + 1
+                            cls_name = VEHICLE_CLASSES[cls_id]
+                            lane    = _estimate_lane(cx, w_f)
+                            detections.append({
+                                "id"    : vid_id,
+                                "class" : cls_name,
+                                "conf"  : conf_v,
+                                "box"   : (x1, y1, x2, y2),
+                                "centre": (cx, cy),
+                                "size"  : (bw, bh),
+                                "lane"  : lane,
+                            })
+                    last_detections = detections
+                else:
+                    detections = last_detections   # reuse previous frame's boxes
+
+                # Terminal table (every N frames) — non-blocking
+                if frame_count % args.print_every == 0:
+                    printer.submit(frame_count, actual_fps, detections, source_label)
+
+                # Draw on frame
+                if not args.no_window:
+                    vis = _draw_detections(
+                        frame.copy(), detections, frame_count,
+                        actual_fps, source_label)
+                    if scale < 1.0:
+                        vis = cv2.resize(vis, (disp_w, disp_h),
+                                         interpolation=cv2.INTER_AREA)
+                    cv2.imshow("System A", vis)
+
             else:
-                print(f"\n  {DIM}  — No vehicles on road —{RESET}\n")
+                # ── Simulation terminal ────────────────────────────────────────
+                _clear()
+                print(f"{CYAN}  Frame #{frame_count}  |  {actual_fps:.1f} FPS  "
+                      f"|  Vehicles: {len(active_cars)}{RESET}")
+                for v in active_cars:
+                    col = RED if v.noise_db > threshold else GREEN
+                    print(f"    {CYAN}#{v.track_id:<6}{RESET}  "
+                          f"{YELLOW}{v.plate:<14}{RESET}"
+                          f"  pos=({v.x:.1f},{v.y:.1f})m  "
+                          f"speed={v.speed:.1f}m/s  "
+                          f"{col}dB={v.noise_db:.1f}{RESET}")
 
-            _footer(last_ocr_plate, last_ocr_read, threshold)
+                if not args.no_window:
+                    vis = _draw_sim_overlay(
+                        frame.copy(), active_cars, renderer, noise_map, threshold)
+                    cv2.imshow("System A", vis)
 
-            # ── Print every vehicle's raw dict for complete data ───────────────
-            print(f"\n  {DIM}Full structured data per vehicle:{RESET}")
-            for v in tracked_list:
-                v["noise_db"]  = noise_map.get(v["track_id"], 0.0)
-                v["violation"] = v["noise_db"] > threshold
-                print(f"    {DIM}{v}{RESET}")
-
-            # ── OpenCV window ──────────────────────────────────────────────────
+            # ── Key handler ───────────────────────────────────────────────────
             if not args.no_window:
-                vis = _draw_overlay(frame.copy(), active_cars, renderer, noise_map)
-                cv2.imshow("System A — Real-Time Video Detection", vis)
-                key = cv2.waitKey(max(1, int(dt * 1000))) & 0xFF
-                if key == ord("q"):
+                # Real video: waitKey=1 (don't throttle — YOLO sets the pace)
+                # Simulation: throttle to target FPS
+                wait_ms = 1 if real_video else max(1, int(dt * 1000))
+                if cv2.waitKey(wait_ms) & 0xFF == ord("q"):
                     break
             else:
-                time.sleep(dt)
+                if not real_video:
+                    time.sleep(dt)
 
     except KeyboardInterrupt:
-        print(f"\n{YELLOW}  Interrupted by user.{RESET}")
+        print(f"\n{YELLOW}  Interrupted.{RESET}")
     finally:
+        printer.stop()
         if cap:
             cap.release()
         cv2.destroyAllWindows()
-        print(f"\n{CYAN}  Session Summary:{RESET}")
-        print(f"    Frames processed : {frame_count}")
-        print(f"    Total detections : {total_detected}")
-        print(f"    Violations logged: {violation_count}")
-        print(f"    Active tracks    : {tracker.get_track_count()}")
-        print()
+        print(f"\n{CYAN}  Done. Total frames processed: {frame_count}{RESET}")
 
 
 if __name__ == "__main__":
