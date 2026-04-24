@@ -36,7 +36,10 @@ class PlateOCR:
         _, binary = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
         # 5. Extraction: Run the AI
-        text = pytesseract.image_to_string(binary, config=self.config)
+        try:
+            text = pytesseract.image_to_string(binary, config=self.config)
+        except Exception:
+            return "TESSERACT_NOT_INSTALLED"
 
         return self._clean_plate(text)
 

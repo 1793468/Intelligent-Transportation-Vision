@@ -21,6 +21,23 @@ class Vehicle:
         colors = [(220, 50, 50), (50, 150, 220), (80, 200, 80), (220, 180, 50), (150, 100, 220), (200, 200, 200)]
         return random.choice(colors)
 
+    @property
+    def engine_rpm(self):
+        """Approximate engine RPM from speed (simplified 4-speed transmission model)."""
+        spd_kmh = self.speed * 3.6
+        if spd_kmh < 20:
+            gear_ratio = 3.5
+        elif spd_kmh < 40:
+            gear_ratio = 2.1
+        elif spd_kmh < 70:
+            gear_ratio = 1.4
+        else:
+            gear_ratio = 1.0
+        final_drive  = 3.7
+        tire_radius  = 0.31  # metres
+        rpm = (self.speed * gear_ratio * final_drive * 60) / (2 * 3.14159 * tire_radius)
+        return max(800.0, min(6500.0, rpm))
+
     def update(self, dt, road_length=120):
         self.y += self.speed * dt
         if self.y > road_length:

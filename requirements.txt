@@ -5,3 +5,9 @@ arabic-reshaper
 python-bidi
 pytesseract
 ultralytics
+PyQt5
+scipy
+matplotlib
+pandas
+openpyxl
+pytest
